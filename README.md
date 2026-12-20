@@ -5,3 +5,4 @@
 ## Daily Engineering Log
 - **Day 1:** Initialized repository architecture (`backend/`, `frontend/`, `data/`, `docs/`) and ingested the full Hyderabad metropolitan OpenStreetMap road graph (**224,646 junctions**, **582,257 road segments**) alongside a 12-zone live Open-Meteo environmental feed (PM2.5, US AQI, ambient heat, solar radiation, and wind vectors).
 - **Day 2:** Expanded live monitoring to 36 Hyderabad neighborhoods, extracted 25 green/water cooling anchors and 12 industrial plume zones, and fetched **78,624 real hourly historical records** (90-day archive) for Spatial XGBoost training and local CPCB fine-tuning.
+- **Day 3:** Built vectorized KDTree spatial feature engineering (`backend/ml/day3_feature_engineering.py`) across all **582,257 Hyderabad road segments**—computing park/lake cooling decay, industrial plume bearings, road emission factors, and the Dual-Mode Traffic Congestion baseline.
