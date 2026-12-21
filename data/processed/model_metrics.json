@@ -1,0 +1,35 @@
+{
+  "pm25_base_model": {
+    "rmse": 7.855,
+    "mae": 6.043,
+    "r2": 0.738
+  },
+  "pm25_finetuned_cpcb": {
+    "rmse": 7.799,
+    "mae": 6.017,
+    "r2": 0.7418
+  },
+  "rmse_improvement_pct": 0.71,
+  "heat_model_finetuned": {
+    "rmse_c": 0.194,
+    "r2": 0.9977
+  },
+  "features": [
+    "lat",
+    "lon",
+    "temperature_2m",
+    "relative_humidity_2m",
+    "wind_speed_10m",
+    "wind_direction_10m",
+    "shortwave_radiation",
+    "hour_sin",
+    "hour_cos",
+    "is_weekend",
+    "dist_green_m",
+    "green_cooling_factor",
+    "dist_ind_m",
+    "downwind_plume_score",
+    "road_emission_factor",
+    "traffic_index"
+  ]
+}
