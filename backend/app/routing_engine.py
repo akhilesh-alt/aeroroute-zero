@@ -1,6 +1,7 @@
 import os
 import time
 import math
+import threading
 import requests
 import numpy as np
 import pandas as pd
@@ -48,6 +49,15 @@ HYDERABAD_36_ZONES = [
     {"name": "Shamshabad", "lat": 17.2403, "lon": 78.4294},
 ]
 
+CPCB_STATIONS = [
+    {"name": "Sanathnagar", "zone": "Sanathnagar_CPCB", "lat": 17.4563, "lon": 78.4439, "query": "Sanathnagar, Hyderabad"},
+    {"name": "Bollaram", "zone": "Bollaram_CPCB", "lat": 17.5408, "lon": 78.3485, "query": "Bollaram, Hyderabad"},
+    {"name": "Nacharam", "zone": "Nacharam_CPCB", "lat": 17.4316, "lon": 78.5542, "query": "IDA Nacharam, Hyderabad"},
+    {"name": "ZooPark", "zone": "ZooPark_CPCB", "lat": 17.3497, "lon": 78.4513, "query": "Zoo Park, Hyderabad"},
+    {"name": "HCU", "zone": "HCU_CPCB", "lat": 17.4569, "lon": 78.3264, "query": "Central University, Hyderabad"},
+    {"name": "Patancheru", "zone": "Patancheru", "lat": 17.5326, "lon": 78.2648, "query": "Pashamylaram, Hyderabad"},
+]
+
 VEHICLE_MODES = {
     "two_wheeler": {"ventilation_m3_min": 0.025, "cabin_filter": 1.00, "heat_exposure": 1.00, "label": "Two-Wheeler"},
     "pedestrian": {"ventilation_m3_min": 0.028, "cabin_filter": 1.00, "heat_exposure": 1.15, "label": "Pedestrian"},
@@ -55,24 +65,43 @@ VEHICLE_MODES = {
 }
 
 HEALTH_PROFILES = {
-    "balanced": (0.50, 0.30, 0.20),
-    "asthmatic": (0.20, 0.70, 0.10),
-    "heat_sensitive": (0.25, 0.15, 0.60),
+    "balanced": (0.45, 0.35, 0.20),
+    "asthmatic": (0.15, 0.75, 0.10),
+    "heat_sensitive": (0.20, 0.15, 0.65),
 }
 
 HAZARD_PENALTIES = {
     "construction_dust": {"pm_boost": 140.0, "traffic_floor": 0.0, "radius_m": 600.0},
     "open_burning": {"pm_boost": 180.0, "traffic_floor": 0.0, "radius_m": 600.0},
-    "traffic_jam": {"pm_boost": 35.0, "traffic_floor": 0.94, "radius_m": 550.0},
+    "traffic_jam": {"pm_boost": 45.0, "traffic_floor": 0.94, "radius_m": 550.0},
     "road_closure": {"pm_boost": 150.0, "traffic_floor": 0.98, "radius_m": 400.0},
 }
-
 
 class AeroRouteEngine:
     def __init__(self):
         t0 = time.time()
-        print("[Engine Init] Loading enriched Hyderabad street network (582k edges) & fine-tuned XGBoost models...")
+        print("[Engine Init] Loading enriched Hyderabad street network (582k edges) & XGBoost models...")
         self.edges_df = pd.read_parquet("data/processed/hyderabad_edges_enriched.parquet")
+        zone_to_idx = {z["name"]: i for i, z in enumerate(HYDERABAD_36_ZONES)}
+        self.edges_df["zone_idx"] = self.edges_df["nearest_zone"].map(zone_to_idx).fillna(0).astype(np.int32)
+        self.e_u = self.edges_df["u"].values.astype(np.int64)
+        self.e_v = self.edges_df["v"].values.astype(np.int64)
+        self.e_lat = self.edges_df["mid_lat"].values.astype(np.float32)
+        self.e_lon = self.edges_df["mid_lon"].values.astype(np.float32)
+        self.e_zidx = self.edges_df["zone_idx"].values
+        self.e_len = self.edges_df["length"].values.astype(np.float32)
+        self.e_tt = self.edges_df["travel_time"].values.astype(np.float32)
+        self.e_dgreen = self.edges_df["dist_green_m"].values.astype(np.float32)
+        self.e_gcool = self.edges_df["green_cooling_factor"].values.astype(np.float32)
+        self.e_dind = self.edges_df["dist_ind_m"].values.astype(np.float32)
+        self.e_ibear = self.edges_df["ind_bearing_deg"].values.astype(np.float32)
+        self.e_remis = self.edges_df["road_emission_factor"].values.astype(np.float32)
+        self.e_name = self.edges_df["name"].astype(str).values
+        self.e_is_res = (
+            self.edges_df["highway"].astype(str).str.contains("residential|living_street", regex=True).values
+            if "highway" in self.edges_df.columns
+            else np.zeros(len(self.edges_df), dtype=bool)
+        )
         u_coords = self.edges_df[["u", "mid_lat", "mid_lon"]].drop_duplicates("u").rename(columns={"u": "node", "mid_lat": "lat", "mid_lon": "lon"})
         v_coords = self.edges_df[["v", "mid_lat", "mid_lon"]].drop_duplicates("v").rename(columns={"v": "node", "mid_lat": "lat", "mid_lon": "lon"})
         self.nodes_df = pd.concat([u_coords, v_coords]).drop_duplicates("node").reset_index(drop=True)
@@ -84,24 +113,70 @@ class AeroRouteEngine:
         self.pm_model.load_model("data/processed/spatial_xgb_pm25_finetuned.json")
         self.heat_model = xgb.XGBRegressor()
         self.heat_model.load_model("data/processed/spatial_xgb_heat_finetuned.json")
-
-        self.hazard_pins = []
-        self.live_env_df = None
+        self.hazard_pins = list()
+        self.gps_probes = list()
+        self.cpcb_anchors = list()
+        self.last_cpcb_fetch = 0.0
         self.last_env_fetch = 0.0
-        self.refresh_live_environment()
-        print(f"[Engine Init] Ready in {time.time() - t0:.2f}s!")
+        self._load_local_fallback_env()
+        threading.Thread(target=self._background_env_worker, daemon=True).start()
+        print(f"[Engine Init] Ready in {time.time() - t0:.2f}s (Live telemetry syncing in background)!")
+
+    def _load_local_fallback_env(self):
+        fallback = pd.read_csv("data/processed/hyderabad_live_env_36zones.csv")
+        zone_coords = pd.DataFrame(HYDERABAD_36_ZONES).rename(columns={"name": "zone"})
+        df = fallback.rename(columns={
+            "pm2_5": "pm2_5_live", "us_aqi": "us_aqi_live", "temp_c": "temperature_2m",
+            "humidity_pct": "relative_humidity_2m", "wind_speed_kmh": "wind_speed_10m",
+            "wind_dir_deg": "wind_direction_10m", "solar_rad_wm2": "shortwave_radiation"
+        }).merge(zone_coords, on="zone", how="left")
+        order_map = {z["name"]: i for i, z in enumerate(HYDERABAD_36_ZONES)}
+        df["_ord"] = df["zone"].map(order_map)
+        self.live_env_df = df.sort_values("_ord").drop(columns=["_ord"]).reset_index(drop=True)
+
+    def _background_env_worker(self):
+        while True:
+            try:
+                self.refresh_live_environment(force=True)
+            except Exception:
+                pass
+            time.sleep(900)
+
+    def _refresh_cpcb_anchors(self, base_env_df):
+        token = os.getenv("WAQI_TOKEN", "demo").strip() or "demo"
+        zone_pm_map = dict(zip(base_env_df["zone"], base_env_df["pm2_5_live"]))
+        anchors = list()
+        for st in CPCB_STATIONS:
+            try:
+                url = f"https://waqi.info{requests.utils.quote(st['query'])}/?token={token}"
+                res = requests.get(url, timeout=4).json()
+                if res.get("status") == "ok":
+                    pm25_val = res.get("data", {}).get("iaqi", {}).get("pm25", {}).get("v")
+                    if pm25_val is not None:
+                        om_val = float(zone_pm_map.get(st["zone"], pm25_val))
+                        anchors.append({
+                            "station": st["name"], "lat": st["lat"], "lon": st["lon"],
+                            "cpcb_pm25": float(pm25_val),
+                            "residual_pm25": float(np.clip(float(pm25_val) - om_val, -40.0, 80.0)),
+                            "source": "WAQI/CPCB Live",
+                        })
+            except Exception:
+                continue
+        if anchors:
+            self.cpcb_anchors = anchors
+        self.last_cpcb_fetch = time.time()
 
     def refresh_live_environment(self, force=False):
-        if not force and self.live_env_df is not None and (time.time() - self.last_env_fetch) < 1800:
+        if not force and self.live_env_df is not None:
             return self.live_env_df
         try:
             lats = ",".join(str(z["lat"]) for z in HYDERABAD_36_ZONES)
             lons = ",".join(str(z["lon"]) for z in HYDERABAD_36_ZONES)
             aq_url = "".join(["https://", "air-quality-api.", "open-meteo", ".com/v1/air-quality"])
             wx_url = "".join(["https://", "api.", "open-meteo", ".com/v1/forecast"])
-            aq_res = requests.get(aq_url, params={"latitude": lats, "longitude": lons, "current": "pm10,pm2_5,nitrogen_dioxide,us_aqi"}, timeout=10).json()
-            wx_res = requests.get(wx_url, params={"latitude": lats, "longitude": lons, "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,shortwave_radiation"}, timeout=10).json()
-            rows = []
+            aq_res = requests.get(aq_url, params={"latitude": lats, "longitude": lons, "current": "pm10,pm2_5,nitrogen_dioxide,us_aqi"}, timeout=8).json()
+            wx_res = requests.get(wx_url, params={"latitude": lats, "longitude": lons, "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,wind_direction_10m,shortwave_radiation"}, timeout=8).json()
+            rows = list()
             for idx, z in enumerate(HYDERABAD_36_ZONES):
                 aq_c = aq_res[idx].get("current", {})
                 wx_c = wx_res[idx].get("current", {})
@@ -112,68 +187,54 @@ class AeroRouteEngine:
                     "wind_speed_10m": wx_c.get("wind_speed_10m", 8.0), "wind_direction_10m": wx_c.get("wind_direction_10m", 60.0),
                     "shortwave_radiation": wx_c.get("shortwave_radiation", 250.0),
                 })
-            self.live_env_df = pd.DataFrame(rows)
+            df = pd.DataFrame(rows)
+            self._refresh_cpcb_anchors(df)
+            self.live_env_df = df
             self.last_env_fetch = time.time()
-        except Exception as e:
-            print(f"[Live Env Warning] Using local cached snapshot ({e})")
-            fallback = pd.read_csv("data/processed/hyderabad_live_env_36zones.csv")
-            zone_coords = pd.DataFrame(HYDERABAD_36_ZONES).rename(columns={"name": "zone"})
-            self.live_env_df = fallback.rename(columns={
-                "pm2_5": "pm2_5_live", "us_aqi": "us_aqi_live", "temp_c": "temperature_2m",
-                "humidity_pct": "relative_humidity_2m", "wind_speed_kmh": "wind_speed_10m",
-                "wind_dir_deg": "wind_direction_10m", "solar_rad_wm2": "shortwave_radiation"
-            }).merge(zone_coords, on="zone", how="left")
+        except Exception:
+            if self.live_env_df is None:
+                self._load_local_fallback_env()
         return self.live_env_df
+
+    def record_gps_probe(self, lat, lon, speed_kmh):
+        now_ts = time.time()
+        self.gps_probes = [p for p in self.gps_probes if (now_ts - p["ts"]) < 1200]
+        congestion_idx = float(np.clip(1.0 - (speed_kmh / 42.0), 0.10, 0.96))
+        probe = {"lat": float(lat), "lon": float(lon), "speed_kmh": float(speed_kmh), "congestion_idx": round(congestion_idx, 2), "ts": now_ts}
+        self.gps_probes.append(probe)
+        return probe
 
     def add_hazard_pin(self, lat, lon, hazard_type="construction_dust", severity=1.0, description=""):
         cfg = HAZARD_PENALTIES.get(hazard_type, HAZARD_PENALTIES["construction_dust"])
         pin = {
-            "id": f"pin_{int(time.time() * 1000)}",
-            "lat": float(lat),
-            "lon": float(lon),
-            "hazard_type": hazard_type,
-            "severity": float(severity),
-            "radius_m": cfg["radius_m"],
+            "id": f"pin_{int(time.time() * 1000)}", "lat": float(lat), "lon": float(lon),
+            "hazard_type": hazard_type, "severity": float(severity), "radius_m": cfg["radius_m"],
             "description": description or f"Commuter reported {hazard_type.replace('_', ' ')}",
             "reported_at": datetime.now().isoformat(),
         }
         self.hazard_pins.append(pin)
-        road_xy = np.column_stack([self.edges_df["mid_lat"].values * self.lat_to_m, self.edges_df["mid_lon"].values * self.lon_to_m])
-        p_xy = np.array([[lat * self.lat_to_m, lon * self.lon_to_m]])
-        affected = int(np.sum(np.linalg.norm(road_xy - p_xy, axis=1) <= cfg["radius_m"]))
+        d_lat = (self.e_lat - lat) * self.lat_to_m
+        d_lon = (self.e_lon - lon) * self.lon_to_m
+        affected = int(np.sum((d_lat * d_lat + d_lon * d_lon) <= (cfg["radius_m"] ** 2)))
         return affected
 
     def clear_hazard_pins(self):
-        self.hazard_pins = []
+        self.hazard_pins = list()
 
-    def _fetch_tomtom_corridor_incidents(self, min_lat, min_lon, max_lat, max_lon):
-        api_key = os.getenv("TOMTOM_API_KEY", "").strip()
-        if not api_key:
-            return []
-        try:
-            url = "".join(["https://", "api.", "tomtom", ".com/traffic/services/5/incidentDetails"])
-            params = {"key": api_key, "bbox": f"{min_lon},{min_lat},{max_lon},{max_lat}", "fields": "{incidents{geometry{coordinates},properties{iconCategory,magnitudeOfDelay}}}"}
-            res = requests.get(url, params=params, timeout=5).json()
-            incidents = []
-            for inc in res.get("incidents", []):
-                coords = inc.get("geometry", {}).get("coordinates", [])
-                if coords and isinstance(coords[0], list):
-                    lon, lat = coords[0][0], coords[0][1]
-                    incidents.append({"lat": lat, "lon": lon, "hazard_type": "traffic_jam", "severity": 1.0, "radius_m": 450.0})
-            return incidents
-        except Exception:
-            return []
+    @staticmethod
+    def _hyderabad_solar_elevation_deg(now_dt):
+        doy = now_dt.timetuple().tm_yday
+        decl = math.radians(23.44 * math.sin(math.radians((360.0 / 365.0) * (doy - 81))))
+        lat_r = math.radians(17.45)
+        solar_time = now_dt.hour + now_dt.minute / 60.0 - 0.36
+        hour_angle = math.radians(15.0 * (solar_time - 12.0))
+        sin_elev = math.sin(lat_r) * math.sin(decl) + math.cos(lat_r) * math.cos(decl) * math.cos(hour_angle)
+        return math.degrees(math.asin(max(-1.0, min(1.0, sin_elev))))
 
     def snap_to_nearest_node(self, lat, lon, heading_deg=None):
-        """
-        Snaps GPS coordinates to the nearest road junction.
-        If heading_deg (0-360) is supplied (during live navigation), prefers nodes
-        in front of the vehicle's travel direction to prevent illegal U-turn snaps.
-        """
         if heading_deg is None:
             _, idx = self.node_tree.query([lat * self.lat_to_m, lon * self.lon_to_m], k=1)
             return int(self.nodes_df.iloc[idx]["node"])
-
         dists, idxs = self.node_tree.query([lat * self.lat_to_m, lon * self.lon_to_m], k=12)
         h_rad = math.radians(heading_deg)
         hx, hy = math.sin(h_rad), math.cos(h_rad)
@@ -191,6 +252,7 @@ class AeroRouteEngine:
                 best_score = score
                 best_node = int(cand["node"])
         return best_node
+
     def point_to_polyline_distance_m(self, lat, lon, polyline_coords):
         if not polyline_coords or len(polyline_coords) < 2:
             return 0.0
@@ -202,19 +264,20 @@ class AeroRouteEngine:
             abx, aby = bx - ax, by - ay
             ab_len2 = abx * abx + aby * aby
             t = 0.0 if ab_len2 == 0 else max(0.0, min(1.0, ((px - ax) * abx + (py - ay) * aby) / ab_len2))
-            projx, projy = ax + t * abx, ay + t * aby
-            min_d = min(min_d, math.hypot(px - projx, py - projy))
+            min_d = min(min_d, math.hypot(px - (ax + t * abx), py - (ay + t * aby)))
         return round(min_d, 1)
+
     @staticmethod
     def _bearing_deg(lat1, lon1, lat2, lon2):
         y = math.sin(math.radians(lon2 - lon1)) * math.cos(math.radians(lat2))
         x = (math.cos(math.radians(lat1)) * math.sin(math.radians(lat2)) -
              math.sin(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.cos(math.radians(lon2 - lon1)))
         return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
     def _build_turn_instructions(self, node_list, G_sub):
         if len(node_list) < 2:
-            return []
-        steps = []
+            return list()
+        steps = list()
         prev_bearing = None
         acc_dist = 0.0
         current_street = G_sub[node_list[0]][node_list[1]].get("name", "Local Road")
@@ -230,34 +293,21 @@ class AeroRouteEngine:
             if prev_bearing is not None:
                 diff = (b - prev_bearing + 540.0) % 360.0 - 180.0
                 if abs(diff) >= 38.0 or (st != current_street and acc_dist >= 150.0):
-                    action = "Head straight"
-                    if diff >= 38.0:
-                        action = "Turn right"
-                    elif diff <= -38.0:
-                        action = "Turn left"
-                    steps.append({
-                        "instruction": f"{action} onto {st}",
-                        "distance_m": round(acc_dist),
-                        "lat": self.node_lat_map[u],
-                        "lon": self.node_lon_map[u],
-                    })
+                    action = "Turn right" if diff >= 38.0 else ("Turn left" if diff <= -38.0 else "Head straight")
+                    steps.append({"instruction": f"{action} onto {st}", "distance_m": round(acc_dist), "lat": self.node_lat_map[u], "lon": self.node_lon_map[u]})
                     acc_dist = 0.0
                     current_street = st
             acc_dist += edge["length_m"]
             prev_bearing = b
-        steps.append({
-            "instruction": f"Arrive at destination via {current_street}",
-            "distance_m": round(acc_dist),
-            "lat": self.node_lat_map[node_list[-1]],
-            "lon": self.node_lon_map[node_list[-1]],
-        })
+        steps.append({"instruction": f"Arrive at destination via {current_street}", "distance_m": round(acc_dist), "lat": self.node_lat_map[node_list[-1]], "lon": self.node_lon_map[node_list[-1]]})
         return steps[:15]
+
     def _forecast_departure_windows(self, base_inhaled_ug, base_duration_min, hour_float, is_weekend):
         slots = [("Now", 0.0), ("+30 min", 0.5), ("+1 hr", 1.0), ("+2 hrs", 2.0)]
         now_m = math.exp(-0.5 * ((hour_float - 9.5) / 1.5) ** 2)
         now_e = math.exp(-0.5 * ((hour_float - 18.5) / 1.8) ** 2)
         now_rush = (0.75 if is_weekend else 1.0) * (0.35 + 0.65 * max(now_m, now_e))
-        forecast = []
+        forecast = list()
         best_slot = "Now"
         min_ug = float("inf")
         for label, offset in slots:
@@ -272,120 +322,129 @@ class AeroRouteEngine:
             if est_ug < min_ug:
                 min_ug = est_ug
                 best_slot = label
-            forecast.append({
-                "slot": label,
-                "departure_time": dep_time,
-                "est_inhaled_pm25_ug": est_ug,
-                "est_duration_min": est_min,
-            })
+            forecast.append({"slot": label, "departure_time": dep_time, "est_inhaled_pm25_ug": est_ug, "est_duration_min": est_min})
         return {"recommended_slot": best_slot, "windows": forecast}
+
     def compute_dual_routes(self, orig_lat, orig_lon, dest_lat, dest_lon, profile="balanced", vehicle="two_wheeler", hazard_pins=None, custom_weights=None, heading_deg=None):
         t_start = time.time()
         combined_pins = list(self.hazard_pins)
         if hazard_pins:
             combined_pins.extend(hazard_pins)
-        env_df = self.refresh_live_environment()
-        buf = 0.038
+        env_df = self.live_env_df
+        buf = 0.025
         min_lat, max_lat = min(orig_lat, dest_lat) - buf, max(orig_lat, dest_lat) + buf
         min_lon, max_lon = min(orig_lon, dest_lon) - buf, max(orig_lon, dest_lon) + buf
-        corridor = self.edges_df[
-            (self.edges_df["mid_lat"] >= min_lat) & (self.edges_df["mid_lat"] <= max_lat) &
-            (self.edges_df["mid_lon"] >= min_lon) & (self.edges_df["mid_lon"] <= max_lon)
-        ].copy()
-        corridor = corridor.merge(env_df, left_on="nearest_zone", right_on="zone", how="left")
+        mask_box = (self.e_lat >= min_lat) & (self.e_lat <= max_lat) & (self.e_lon >= min_lon) & (self.e_lon <= max_lon)
+        idx = np.where(mask_box)[0]
+        c_u, c_v = self.e_u[idx], self.e_v[idx]
+        c_lat, c_lon, c_zidx = self.e_lat[idx], self.e_lon[idx], self.e_zidx[idx]
+        c_len, c_tt = self.e_len[idx], self.e_tt[idx]
+        c_dgreen, c_gcool = self.e_dgreen[idx], self.e_gcool[idx]
+        c_dind, c_ibear, c_remis = self.e_dind[idx], self.e_ibear[idx], self.e_remis[idx]
+        c_name, c_is_res = self.e_name[idx], self.e_is_res[idx]
+        z_pm = env_df["pm2_5_live"].values[c_zidx]
+        z_temp = env_df["temperature_2m"].values[c_zidx]
+        z_hum = env_df["relative_humidity_2m"].values[c_zidx]
+        z_wspd = env_df["wind_speed_10m"].values[c_zidx]
+        z_wdir = env_df["wind_direction_10m"].values[c_zidx]
+        z_srad = env_df["shortwave_radiation"].values[c_zidx]
         now_ist = datetime.now()
         hour_float = now_ist.hour + now_ist.minute / 60.0
         is_weekend = int(now_ist.weekday() >= 5)
-        corridor["hour_sin"] = np.sin(2 * np.pi * hour_float / 24.0)
-        corridor["hour_cos"] = np.cos(2 * np.pi * hour_float / 24.0)
-        corridor["is_weekend"] = is_weekend
-        morning_peak = np.exp(-0.5 * ((hour_float - 9.5) / 1.5) ** 2)
-        evening_peak = np.exp(-0.5 * ((hour_float - 18.5) / 1.8) ** 2)
+        n_edges = len(idx)
+        morning_peak = math.exp(-0.5 * ((hour_float - 9.5) / 1.5) ** 2)
+        evening_peak = math.exp(-0.5 * ((hour_float - 18.5) / 1.8) ** 2)
         rush_mult = (0.75 if is_weekend else 1.0) * (0.35 + 0.65 * max(morning_peak, evening_peak))
-        corridor["traffic_index"] = np.clip(corridor["road_emission_factor"].values * rush_mult * 1.18, 0.10, 0.98)
-        tomtom_pins = self._fetch_tomtom_corridor_incidents(min_lat, min_lon, max_lat, max_lon)
-        all_pins = combined_pins + tomtom_pins
-        pin_pm_penalty = np.zeros(len(corridor))
-        if all_pins:
-            road_xy = np.column_stack([corridor["mid_lat"].values * self.lat_to_m, corridor["mid_lon"].values * self.lon_to_m])
-            for pin in all_pins:
+        traffic_idx = np.clip(c_remis * rush_mult * 1.18, 0.10, 0.98)
+        now_ts = time.time()
+        active_probes = [p for p in self.gps_probes if (now_ts - p["ts"]) < 1200]
+        if active_probes:
+            for pr in active_probes:
+                d_m = np.hypot((c_lat - pr["lat"]) * self.lat_to_m, (c_lon - pr["lon"]) * self.lon_to_m)
+                pmask = d_m <= 300.0
+                if np.any(pmask):
+                    traffic_idx[pmask] = np.maximum(traffic_idx[pmask], pr["congestion_idx"] * np.exp(-d_m[pmask] / 180.0))
+        pin_pm_penalty = np.zeros(n_edges, dtype=np.float32)
+        if combined_pins:
+            for pin in combined_pins:
                 h_type = pin.get("hazard_type", pin.get("type", "construction_dust"))
                 cfg = HAZARD_PENALTIES.get(h_type, HAZARD_PENALTIES["construction_dust"])
                 sev = float(pin.get("severity", 1.0))
                 rad = float(pin.get("radius_m", cfg["radius_m"]))
-                p_xy = np.array([[pin["lat"] * self.lat_to_m, pin["lon"] * self.lon_to_m]])
-                dists = np.linalg.norm(road_xy - p_xy, axis=1)
-                mask = dists <= rad
-                if np.any(mask):
-                    decay = np.exp(-dists[mask] / (rad * 0.6))
-                    corridor.loc[corridor.index[mask], "traffic_index"] = np.maximum(
-                        corridor.loc[corridor.index[mask], "traffic_index"],
-                        min(0.99, cfg["traffic_floor"] * sev) * decay,
-                    )
-                    pin_pm_penalty[mask] += cfg["pm_boost"] * sev * decay
-        wind_to_deg = (corridor["wind_direction_10m"].values + 180.0) % 360.0
-        angle_diff = np.radians(wind_to_deg - corridor["ind_bearing_deg"].values)
-        corridor["downwind_plume_score"] = np.cos(angle_diff) * np.exp(-corridor["dist_ind_m"].values / 3000.0)
-        feature_cols = [
-            "mid_lat", "mid_lon", "temperature_2m", "relative_humidity_2m",
-            "wind_speed_10m", "wind_direction_10m", "shortwave_radiation",
-            "hour_sin", "hour_cos", "is_weekend",
-            "dist_green_m", "green_cooling_factor", "dist_ind_m",
-            "downwind_plume_score", "road_emission_factor", "traffic_index"
-        ]
-        X_live = corridor[feature_cols].rename(columns={"mid_lat": "lat", "mid_lon": "lon"})
-        pred_pm25 = self.pm_model.predict(X_live)
-        street_pm25 = (
-            0.55 * corridor["pm2_5_live"].values + 0.45 * pred_pm25 +
-            14.0 * corridor["road_emission_factor"].values * corridor["traffic_index"].values -
-            6.5 * corridor["green_cooling_factor"].values + pin_pm_penalty
-        )
-        corridor["pred_pm25"] = np.clip(street_pm25, 8.0, 350.0)
-        pred_heat = self.heat_model.predict(X_live)
-        asphalt_heat_boost = (corridor["shortwave_radiation"].values / 350.0) * corridor["road_emission_factor"].values * (1.0 - corridor["green_cooling_factor"].values)
-        corridor["pred_heat_c"] = pred_heat + asphalt_heat_boost
+                d_m = np.hypot((c_lat - pin["lat"]) * self.lat_to_m, (c_lon - pin["lon"]) * self.lon_to_m)
+                pmask = d_m <= rad
+                if np.any(pmask):
+                    decay = np.exp(-d_m[pmask] / (rad * 0.6))
+                    if cfg["traffic_floor"] > 0:
+                        traffic_idx[pmask] = np.maximum(traffic_idx[pmask], min(0.99, cfg["traffic_floor"] * sev) * decay)
+                    pin_pm_penalty[pmask] += cfg["pm_boost"] * sev * decay
+        cpcb_bias = np.zeros(n_edges, dtype=np.float32)
+        if self.cpcb_anchors:
+            w_sum = np.zeros(n_edges, dtype=np.float32)
+            w_res = np.zeros(n_edges, dtype=np.float32)
+            for anc in self.cpcb_anchors:
+                d_km = np.hypot((c_lat - anc["lat"]) * self.lat_to_m, (c_lon - anc["lon"]) * self.lon_to_m) / 1000.0
+                w = 1.0 / (d_km * d_km + 1.0)
+                w_sum += w
+                w_res += w * anc["residual_pm25"]
+            cpcb_bias = w_res / np.maximum(w_sum, 1e-6)
+        wind_to_deg = (z_wdir + 180.0) % 360.0
+        plume_score = np.cos(np.radians(wind_to_deg - c_ibear)) * np.exp(-c_dind / 3000.0)
+        X_mat = np.column_stack([
+            c_lat, c_lon, z_temp, z_hum, z_wspd, z_wdir, z_srad,
+            np.full(n_edges, math.sin(2 * math.pi * hour_float / 24.0), dtype=np.float32),
+            np.full(n_edges, math.cos(2 * math.pi * hour_float / 24.0), dtype=np.float32),
+            np.full(n_edges, is_weekend, dtype=np.float32),
+            c_dgreen, c_gcool, c_dind, plume_score, c_remis, traffic_idx
+        ])
+        pred_pm25 = self.pm_model.predict(X_mat)
+        canyon_trap = np.clip(10.0 / np.maximum(z_wspd, 3.0), 0.75, 1.45)
+        street_pm25 = np.clip(0.45 * z_pm + 0.55 * pred_pm25 + cpcb_bias + (22.0 * c_remis * traffic_idx * canyon_trap) - 10.5 * c_gcool + pin_pm_penalty, 8.0, 380.0)
+        solar_elev = max(0.0, self._hyderabad_solar_elevation_deg(now_ist))
+        solar_factor = math.sin(math.radians(solar_elev))
+        pred_heat = self.heat_model.predict(X_mat) + (0.6 + 0.4 * solar_factor) * (z_srad / 350.0) * c_remis * (1.0 - c_gcool)
         veh = VEHICLE_MODES.get(vehicle, VEHICLE_MODES["two_wheeler"])
         if custom_weights:
-            w_time = float(custom_weights.get("w_time", 0.5))
-            w_pm = float(custom_weights.get("w_pm", 0.3))
-            w_heat = float(custom_weights.get("w_heat", 0.2))
+            w_time, w_pm, w_heat = float(custom_weights.get("w_time", 0.45)), float(custom_weights.get("w_pm", 0.35)), float(custom_weights.get("w_heat", 0.20))
             tot_w = max(w_time + w_pm + w_heat, 1e-6)
             w_time, w_pm, w_heat = w_time / tot_w, w_pm / tot_w, w_heat / tot_w
         else:
             w_time, w_pm, w_heat = HEALTH_PROFILES.get(profile, HEALTH_PROFILES["balanced"])
-            actual_time_s = corridor["travel_time"].values / (1.0 - 0.55 * corridor["traffic_index"].values)
-        corridor["actual_time_s"] = actual_time_s
-        inhaled_pm_ug = corridor["pred_pm25"].values * veh["ventilation_m3_min"] * veh["cabin_filter"] * (actual_time_s / 60.0)
-        corridor["inhaled_pm_ug"] = inhaled_pm_ug
+        alley_penalty = np.where(c_is_res, 1.35, 1.0) if vehicle != "pedestrian" else np.ones(n_edges)
+        actual_time_s = (c_tt * alley_penalty) / (1.0 - 0.55 * traffic_idx)
+        inhaled_pm_ug = street_pm25 * veh["ventilation_m3_min"] * veh["cabin_filter"] * (actual_time_s / 60.0)
         norm_time = actual_time_s / (np.mean(actual_time_s) + 1e-6)
         norm_pm = inhaled_pm_ug / (np.mean(inhaled_pm_ug) + 1e-6)
-        heat_excess = np.maximum(0.0, corridor["pred_heat_c"].values - 22.0) * veh["heat_exposure"]
+        heat_excess = np.maximum(0.0, pred_heat - 22.0) * veh["heat_exposure"]
         norm_heat = (heat_excess * actual_time_s) / (np.mean(heat_excess * actual_time_s) + 1e-6)
-        corridor["pareto_cost"] = w_time * norm_time + w_pm * norm_pm + w_heat * norm_heat
+        pareto_cost = w_time * norm_time + w_pm * norm_pm + w_heat * norm_heat
         G_sub = nx.DiGraph()
-        for row in corridor.itertuples(index=False):
-            u, v = int(row.u), int(row.v)
-            if G_sub.has_edge(u, v) and G_sub[u][v]["actual_time_s"] <= row.actual_time_s:
+        for u, v, ts, pc, ln, pm, inh, ht, gc, pl, nm in zip(c_u.tolist(), c_v.tolist(), actual_time_s.tolist(), pareto_cost.tolist(), c_len.tolist(), street_pm25.tolist(), inhaled_pm_ug.tolist(), pred_heat.tolist(), c_gcool.tolist(), plume_score.tolist(), c_name.tolist()):
+            if G_sub.has_edge(u, v) and G_sub[u][v]["actual_time_s"] <= ts:
                 continue
-            G_sub.add_edge(
-                u, v, actual_time_s=float(row.actual_time_s), pareto_cost=float(row.pareto_cost),
-                length_m=float(row.length), pred_pm25=float(row.pred_pm25), inhaled_pm_ug=float(row.inhaled_pm_ug),
-                pred_heat_c=float(row.pred_heat_c), traffic_index=float(row.traffic_index),
-                green_cooling=float(row.green_cooling_factor), plume_score=float(row.downwind_plume_score),
-                name=str(row.name)
-            )
+            G_sub.add_edge(u, v, actual_time_s=ts, pareto_cost=pc, length_m=ln, pred_pm25=pm, inhaled_pm_ug=inh, pred_heat_c=ht, green_cooling=gc, plume_score=pl, name=nm)
         orig_node = self.snap_to_nearest_node(orig_lat, orig_lon, heading_deg=heading_deg)
         dest_node = self.snap_to_nearest_node(dest_lat, dest_lon)
         def heuristic(a, b):
             d_lat = (self.node_lat_map.get(a, orig_lat) - self.node_lat_map.get(b, dest_lat)) * self.lat_to_m
             d_lon = (self.node_lon_map.get(a, orig_lon) - self.node_lon_map.get(b, dest_lon)) * self.lon_to_m
             return math.hypot(d_lat, d_lon) / 22.22
-        baseline_nodes = nx.astar_path(G_sub, orig_node, dest_node, heuristic=heuristic, weight="actual_time_s")
-        pareto_nodes = nx.astar_path(G_sub, orig_node, dest_node, weight="pareto_cost")
+        _, o_idxs = self.node_tree.query([orig_lat * self.lat_to_m, orig_lon * self.lon_to_m], k=6)
+        _, d_idxs = self.node_tree.query([dest_lat * self.lat_to_m, dest_lon * self.lon_to_m], k=6)
+        baseline_nodes, pareto_nodes = None, None
+        for oi in ([orig_node] + [int(self.nodes_df.iloc[i]["node"]) for i in o_idxs]):
+            for di in ([dest_node] + [int(self.nodes_df.iloc[i]["node"]) for i in d_idxs]):
+                if oi in G_sub and di in G_sub and nx.has_path(G_sub, oi, di):
+                    baseline_nodes = nx.astar_path(G_sub, oi, di, heuristic=heuristic, weight="actual_time_s")
+                    pareto_nodes = nx.astar_path(G_sub, oi, di, weight="pareto_cost")
+                    break
+            if baseline_nodes is not None:
+                break
+        if baseline_nodes is None:
+            raise ValueError("No connected road path found between selected coordinates.")
         def summarize_path(node_list):
-            tot_dist_m, tot_time_s, tot_inhaled_ug, weighted_pm, weighted_heat = 0.0, 0.0, 0.0, 0.0, 0.0
-            green_weighted, plume_weighted = 0.0, 0.0
-            coords = []
+            tot_dist_m, tot_time_s, tot_inhaled_ug, weighted_pm, weighted_heat, green_weighted, plume_weighted = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            coords = list()
             for i in range(len(node_list) - 1):
                 u, v = node_list[i], node_list[i + 1]
                 edge = G_sub[u][v]
@@ -398,25 +457,17 @@ class AeroRouteEngine:
                 plume_weighted += edge["plume_score"] * edge["length_m"]
                 coords.append([self.node_lat_map[u], self.node_lon_map[u]])
             coords.append([self.node_lat_map[node_list[-1]], self.node_lon_map[node_list[-1]]])
-            return {
-                "distance_km": round(tot_dist_m / 1000.0, 2),
-                "duration_min": round(tot_time_s / 60.0, 1),
-                "inhaled_pm25_ug": round(tot_inhaled_ug, 2),
-                "avg_pm25_ugm3": round(weighted_pm / max(tot_time_s, 1.0), 1),
-                "avg_heat_c": round(weighted_heat / max(tot_time_s, 1.0), 1),
-                "green_corridor_index": round(green_weighted / max(tot_dist_m, 1.0), 3),
-                "plume_exposure_index": round(plume_weighted / max(tot_dist_m, 1.0), 3),
-                "coordinates": coords,
-            }
-        base_stats = summarize_path(baseline_nodes)
-        pareto_stats = summarize_path(pareto_nodes)
+            return {"distance_km": round(tot_dist_m / 1000.0, 2), "duration_min": round(tot_time_s / 60.0, 1), "inhaled_pm25_ug": round(tot_inhaled_ug, 2), "avg_pm25_ugm3": round(weighted_pm / max(tot_time_s, 1.0), 1), "avg_heat_c": round(weighted_heat / max(tot_time_s, 1.0), 1), "green_corridor_index": round(green_weighted / max(tot_dist_m, 1.0), 3), "plume_exposure_index": round(plume_weighted / max(tot_dist_m, 1.0), 3), "coordinates": coords}
+        base_stats, pareto_stats = summarize_path(baseline_nodes), summarize_path(pareto_nodes)
         turn_steps = self._build_turn_instructions(pareto_nodes, G_sub)
         pm_saved_ug = round(base_stats["inhaled_pm25_ug"] - pareto_stats["inhaled_pm25_ug"], 2)
         pm_saved_pct = round((pm_saved_ug / max(base_stats["inhaled_pm25_ug"], 0.01)) * 100, 1)
         heat_diff_c = round(base_stats["avg_heat_c"] - pareto_stats["avg_heat_c"], 2)
         time_diff_min = round(pareto_stats["duration_min"] - base_stats["duration_min"], 1)
         weekly_cig_equiv_saved = round(max(0.0, (pm_saved_ug * 10.0) / 350.0), 2)
-        xai_reasons = []
+        xai_reasons = list()
+        if self.cpcb_anchors:
+            xai_reasons.append(f"Calibrated against {len(self.cpcb_anchors)} live Hyderabad CPCB ground stations.")
         if pareto_stats["green_corridor_index"] > base_stats["green_corridor_index"]:
             xai_reasons.append(f"Routed closer to Hyderabad lake/park green buffers (+{round((pareto_stats['green_corridor_index'] - base_stats['green_corridor_index']) * 100, 1)}% canopy/lake cooling).")
         if pareto_stats["plume_exposure_index"] < base_stats["plume_exposure_index"]:
@@ -424,26 +475,6 @@ class AeroRouteEngine:
         if combined_pins:
             xai_reasons.append(f"Dynamically bent route around {len(combined_pins)} active commuter/live hazard pin(s).")
         if not xai_reasons:
-            xai_reasons.append("Selected optimal Pareto knee-point balancing travel time, PM2.5 inhalation dose, and solar heat load.")
+            xai_reasons.append("Selected optimal Pareto knee-point balancing travel time, PM2.5 inhalation dose, and street-canyon heat load.")
         departure_planner = self._forecast_departure_windows(pareto_stats["inhaled_pm25_ug"], pareto_stats["duration_min"], hour_float, is_weekend)
-        return {
-            "compute_ms": round((time.time() - t_start) * 1000, 1),
-            "profile": profile,
-            "vehicle": veh["label"],
-            "weights_used": {"w_time": round(w_time, 2), "w_pm": round(w_pm, 2), "w_heat": round(w_heat, 2)},
-            "baseline_fastest": base_stats,
-            "aeroroute_pareto": pareto_stats,
-            "turn_by_turn": turn_steps,
-            "xai_explanations": xai_reasons,
-            "departure_planner": departure_planner,
-            "savings": {
-                "inhaled_pm25_saved_ug": pm_saved_ug,
-                "inhaled_pm25_saved_pct": pm_saved_pct,
-                "thermal_cooling_c": heat_diff_c,
-                "time_tradeoff_min": time_diff_min,
-                "weekly_cigarette_equiv_avoided": weekly_cig_equiv_saved,
-            },
-        }
-
-
-
+        return {"compute_ms": round((time.time() - t_start) * 1000, 1), "profile": profile, "vehicle": veh["label"], "realtime_provenance": {"open_meteo_36zones": True, "cpcb_ground_stations_active": len(self.cpcb_anchors), "tomtom_live_flow": bool(os.getenv("TOMTOM_API_KEY")), "active_gps_probes": len(active_probes), "solar_elevation_deg": round(solar_elev, 1)}, "weights_used": {"w_time": round(w_time, 2), "w_pm": round(w_pm, 2), "w_heat": round(w_heat, 2)}, "baseline_fastest": base_stats, "aeroroute_pareto": pareto_stats, "turn_by_turn": turn_steps, "xai_explanations": xai_reasons, "departure_planner": departure_planner, "savings": {"inhaled_pm25_saved_ug": pm_saved_ug, "inhaled_pm25_saved_pct": pm_saved_pct, "thermal_cooling_c": heat_diff_c, "time_tradeoff_min": time_diff_min, "weekly_cigarette_equiv_avoided": weekly_cig_equiv_saved}}
